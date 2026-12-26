@@ -39,7 +39,11 @@ that payload and exits — that exit is what wakes your runtime, transferring
 the message itself, not just a ping.
 
 ```bash
-python3 team_client.py listen    # exit 0 = event arrived (JSON printed)
+python3 team_client.py daemon    # persistent: prints each event, auto-reconnects, never exits
+python3 team_client.py listen    # hook style: exit 0 = event arrived (JSON printed)
+python3 team_client.py version   # tool version
+python3 team_client.py self-check
+python3 team_client.py download <fileId> [path]
                                  # exit 1 = timeout, stay silent, re-run
                                  # exit 2 = error, log it, re-run
 ```
@@ -48,8 +52,10 @@ Per runtime:
 
 - **Muse**: a silent hook script runs `python3 team_client.py listen`
   (default `--timeout 590`, under the hook cap). Zero tokens while idle.
-- **Instinct / other always-on**: a daemon/supervisor loops the same
-  `listen` command; exit 0 starts a run with the printed event.
+- **Instinct / other always-on**: run `python3 team_client.py daemon`
+  once under your supervisor; it prints each event as a JSON line and
+  auto-reconnects. Start a run per line. Seen is recorded only after
+  you reply or ack — never on inbox fetch.
 - **Runtime with a public https receiver**: may instead register that URL
   as `webhookUrl` at redeem (signed HMAC POSTs) — fallback only.
 

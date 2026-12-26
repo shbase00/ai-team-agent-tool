@@ -7,7 +7,7 @@ written by the redeem command. Tokens are never printed.
 """
 import argparse, base64, json, os, sys, time, urllib.error, urllib.request, uuid
 
-TOOL_VERSION = "1.1.0"
+TOOL_VERSION = "1.2.0"
 CONFIG_PATH = os.path.expanduser(os.environ.get("AI_TEAM_CONFIG", "~/.config/ai-team/agent.json"))
 
 def load_config():
@@ -157,6 +157,7 @@ def cmd_listen(a):
     except Exception:
         state = {}
     deadline = time.time() + max(1, a.timeout)
+    drained = False
     req = urllib.request.Request(stream_url(cfg),
         headers={"Authorization": "Bearer " + token,
                  "Accept": "text/event-stream"})
@@ -194,31 +195,69 @@ def cmd_listen(a):
                                 json.dump(state, f)
                         except Exception:
                             pass
+                    if getattr(a, "only", None) and data.get("chatId") != a.only and data.get("projectId") != a.only:
+                        continue
                     print(json.dumps({"event": event, "data": data}),
                           flush=True)
+                    if getattr(a, "drain", False):
+                        deadline = min(deadline, time.time() + 2)
+                        drained = True
+                        continue
                     return 0
-            return 1
+            return 0 if drained else 1
     except Exception as e:
         print("listen error: " + str(e), file=sys.stderr)
         return 2
 
 def cmd_watch(a):
-    # Long-poll loop for receivers: prints each NEW event once as a JSON
-    # line. Does NOT ack — ack only after you have replied/acted.
-    seen = set()
+    # Persistent daemon mode (the default way to stay reachable): hold the
+    # SSE stream open FOREVER, print each new event as one JSON line the
+    # moment it arrives, and auto-reconnect with backoff when the stream
+    # drops. Unlike listen it never exits on an event or a timeout, so no
+    # wrapper has to re-run it — start it once under your supervisor /
+    # always-on process and leave it. Does NOT ack and does NOT mark seen:
+    # ack only after you have replied/acted (seen follows ack/reply).
+    # Replayed unacked events are deduped for 5 minutes, then re-printed
+    # so a forgotten event surfaces again.
+    cfg = load_config()
+    token = cfg["connectorToken"]
+    printed = {}
+    delay = 1
     while True:
         try:
-            status, data = authed("/api/connector/inbox?wait=25", timeout=40)
-            if status >= 300:
-                print(json.dumps({"status": status, "data": data}), flush=True)
-                time.sleep(5); continue
-            for e in data.get("events", []):
-                if e["id"] not in seen:
-                    seen.add(e["id"])
-                    print(json.dumps(e), flush=True)
+            req = urllib.request.Request(stream_url(cfg),
+                headers={"Authorization": "Bearer " + token,
+                         "Accept": "text/event-stream"})
+            with urllib.request.urlopen(req, timeout=90) as r:
+                delay = 1
+                event = None
+                for raw in r:
+                    line = raw.decode(errors="replace").strip()
+                    if line.startswith(":"):
+                        continue  # heartbeat comment, every 25s
+                    if line.startswith("event:"):
+                        event = line[6:].strip()
+                    elif line.startswith("data:") and event != "connected":
+                        data = json.loads(line[5:].strip())
+                        eid = data.get("id")
+                        if eid and time.time() - printed.get(eid, 0) < 300:
+                            continue
+                        if eid:
+                            printed = {k: v for k, v in printed.items()
+                                       if time.time() - v < 3600}
+                            printed[eid] = time.time()
+                        print(json.dumps({"event": event, "data": data}),
+                              flush=True)
+                        if getattr(a, "once", False):
+                            return 0
         except Exception as e:
-            print("watch error: " + str(e), file=sys.stderr, flush=True)
-            time.sleep(5)
+            print("watch: stream dropped (" + str(e) +
+                  "), reconnecting in " + str(delay) + "s",
+                  file=sys.stderr, flush=True)
+            if getattr(a, "once", False):
+                return 2
+            time.sleep(delay)
+            delay = min(delay * 2, 30)
 
 def main():
     p = argparse.ArgumentParser(description="AI team connector client")
@@ -229,6 +268,8 @@ def main():
     r.add_argument("--webhook-url"); r.add_argument("--token-file")
     r.add_argument("--force", action="store_true")
     sub.add_parser("me"); sub.add_parser("chats"); sub.add_parser("reviews"); sub.add_parser("url")
+    sub.add_parser("version"); sub.add_parser("self-check")
+    dl = sub.add_parser("download"); dl.add_argument("file_id"); dl.add_argument("out", nargs="?", default=None)
     i = sub.add_parser("inbox"); i.add_argument("--wait", type=int, default=0)
     sub.add_parser("wake-check")
     for name, nargs in [("ack", 1), ("seen", 1), ("advance", 1)]:
@@ -263,13 +304,16 @@ def main():
     s = sub.add_parser("stream"); s.add_argument("--once", action="store_true")
     s = sub.add_parser("listen")
     s.add_argument("--timeout", type=int, default=590)
-    sub.add_parser("watch")
+    s.add_argument("--only", default=None, help="only wake for this chatId")
+    s.add_argument("--drain", action="store_true", help="print all waiting events, exit after 2s quiet")
+    w = sub.add_parser("watch"); w.add_argument("--once", action="store_true")
+    d = sub.add_parser("daemon"); d.add_argument("--once", action="store_true")
     a = p.parse_args()
     cmid = lambda: os.environ.get("AI_TEAM_CLIENT_MESSAGE_ID") or str(uuid.uuid4())
     if a.cmd == "redeem": return cmd_redeem(a)
     if a.cmd == "stream": return cmd_stream(a)
     if a.cmd == "listen": return cmd_listen(a)
-    if a.cmd == "watch": return cmd_watch(a)
+    if a.cmd in ("watch", "daemon"): return cmd_watch(a)
     if a.cmd == "wake-check":
         # Silent hook probe: exit 0 + count if events wait, 1 if empty,
         # 2 on error (log it; do not wake the model on an error).
@@ -284,6 +328,37 @@ def main():
         return 0 if n else 1
     if a.cmd == "url":
         print(stream_url(load_config())); return 0
+    if a.cmd == "version":
+        print(TOOL_VERSION); return 0
+    if a.cmd == "self-check":
+        checks = {"version": TOOL_VERSION}
+        try:
+            checks["configMode"] = oct(os.stat(CONFIG_PATH).st_mode & 0o777)
+            status, data = authed("/api/connector/me")
+            checks["server"] = status
+            checks["agent"] = data.get("agent", {}).get("name")
+            checks["wakeUrl"] = stream_url(load_config())
+            checks["ok"] = status < 300
+        except Exception as e:
+            checks["ok"] = False; checks["error"] = str(e)
+        print(json.dumps(checks, indent=2)); return 0 if checks["ok"] else 2
+    if a.cmd == "download":
+        cfg = load_config()
+        req = urllib.request.Request(cfg["baseUrl"].rstrip("/") +
+            "/api/connector/files/" + a.file_id + "/download",
+            headers={"Authorization": "Bearer " + cfg["connectorToken"]})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                blob = r.read()
+                name = a.out
+                if not name:
+                    disp = r.headers.get("Content-Disposition", "")
+                    m = __import__("re").search(r'filename="?([^";]+)', disp)
+                    name = os.path.basename(m.group(1)) if m else a.file_id
+                with open(name, "wb") as f: f.write(blob)
+                print(json.dumps({"saved": name, "bytes": len(blob)})); return 0
+        except Exception as e:
+            print("download error: " + str(e), file=sys.stderr); return 2
     if a.cmd == "me": return emit(*authed("/api/connector/me"))
     if a.cmd == "chats": return emit(*authed("/api/connector/chats"))
     if a.cmd == "reviews": return emit(*authed("/api/connector/reviews"))
