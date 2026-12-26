@@ -7,7 +7,7 @@ written by the redeem command. Tokens are never printed.
 """
 import argparse, base64, hashlib, json, os, sys, time, urllib.error, urllib.request, uuid
 
-TOOL_VERSION = "1.4.0"
+TOOL_VERSION = "1.4.1"
 CONFIG_PATH = os.path.expanduser(os.environ.get("AI_TEAM_CONFIG", "~/.config/ai-team/agent.json"))
 
 def load_config():
@@ -80,6 +80,29 @@ def wake_batch(events):
     return {"event": "wake.batch", "data": {"count": len(events),
         "eventIds": [e.get("id") for e in events], "events": events,
         "ackEach": "python3 team_client.py ack " + " ".join(str(e.get("id")) for e in events)}}
+
+DEDUPE_WINDOW = 86400  # 24h: a delivered event never re-wakes within a day
+def dedupe_state():
+    # ONE persisted state shared by listen AND daemon/watch (and across
+    # restarts): in-memory-only or 5-minute dedupe let reconnect replays
+    # re-wake the agent and duplicate replies (2026-12-26 loops).
+    path = os.path.join(os.path.dirname(CONFIG_PATH) or ".", "listen-state.json")
+    def load():
+        try:
+            with open(path) as f: return json.load(f)
+        except Exception: return {}
+    def seen_recent(eid):
+        return bool(eid and time.time() - load().get(eid, 0) < DEDUPE_WINDOW)
+    def mark(eid):
+        if not eid: return
+        state = load()  # re-read: merge marks from the other process
+        for k in [k for k, v in state.items() if time.time() - v >= DEDUPE_WINDOW]: del state[k]
+        state[eid] = time.time()
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f: json.dump(state, f)
+        except Exception: pass
+    return seen_recent, mark
 
 def cmd_redeem(a):
     if os.path.exists(CONFIG_PATH) and not a.force:
@@ -161,24 +184,12 @@ def cmd_listen(a):
     # (default 3s, max 20) and print ONE wake.batch with the FULL raw
     # events (full message text, no summary, no re-fetch) then exit 0.
     # --batch 0 = exit on first event. Exit 1 silent timeout, 2 error.
-    # Dedupe by event id persisted on disk beside config (5 min), so
+    # Dedupe by event id persisted on disk beside config (24h, shared
+    # with daemon), so
     # reconnect replays never double-wake. Ack each event id separately.
     cfg = load_config()
     token = cfg["connectorToken"]
-    state_path = os.path.join(os.path.dirname(CONFIG_PATH) or ".", "listen-state.json")
-    try:
-        with open(state_path) as f: state = json.load(f)
-    except Exception: state = {}
-    def seen_recent(eid):
-        return bool(eid and time.time() - state.get(eid, 0) < 300)
-    def mark(eid):
-        if not eid: return
-        for k in [k for k, v in state.items() if time.time() - v >= 3600]: del state[k]
-        state[eid] = time.time()
-        try:
-            fd = os.open(state_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w") as f: json.dump(state, f)
-        except Exception: pass
+    seen_recent, mark = dedupe_state()
     deadline = time.time() + max(1, a.timeout)
     batch_window = max(0.0, min(10.0, getattr(a, "batch", 3.0)))
     if getattr(a, "drain", False): batch_window = max(batch_window, 2.0)
@@ -225,11 +236,12 @@ def cmd_watch(a):
     # wrapper has to re-run it — start it once under your supervisor /
     # always-on process and leave it. Does NOT ack and does NOT mark seen:
     # ack only after you have replied/acted (seen follows ack/reply).
-    # Replayed unacked events are deduped for 5 minutes, then re-printed
-    # so a forgotten event surfaces again.
+    # Replayed unacked events are deduped for 24h from the persisted
+    # state shared with listen; the server also claims delivery, so a
+    # reconnect never re-wakes for a freshly delivered event.
     cfg = load_config()
     token = cfg["connectorToken"]
-    printed = {}
+    seen_recent, mark = dedupe_state()
     pending = []
     import threading
     lock = threading.Lock(); timer = [None]
@@ -255,12 +267,9 @@ def cmd_watch(a):
                     elif line.startswith("data:") and event != "connected":
                         data = json.loads(line[5:].strip())
                         eid = data.get("id")
-                        if eid and time.time() - printed.get(eid, 0) < 300:
+                        if seen_recent(eid):
                             continue
-                        if eid:
-                            printed = {k: v for k, v in printed.items()
-                                       if time.time() - v < 3600}
-                            printed[eid] = time.time()
+                        mark(eid)
                         with lock:
                             pending.append({"event": event, **data})
                             full = len(pending) >= max(1, getattr(a, "max_batch", 20))
@@ -347,7 +356,7 @@ def main():
         # Silent hook probe: exit 0 + count if events wait, 1 if empty,
         # 2 on error (log it; do not wake the model on an error).
         try:
-            status, data = authed("/api/connector/inbox")
+            status, data = authed("/api/connector/inbox?claimable=1")
         except Exception as e:
             print("wake-check error: " + str(e), file=sys.stderr); return 2
         if status >= 300:
@@ -430,7 +439,8 @@ def main():
     if a.cmd == "reply":
         return emit(*authed("/api/connector/messages", "POST",
             {"chatId": a.chat_id, "replyToId": a.message_id,
-             "body": " ".join(a.text), "clientMessageId": cmid()}))
+             "body": " ".join(a.text),
+             "clientMessageId": idem_key(a, "reply", [a.chat_id, a.message_id, " ".join(a.text)])}))
     if a.cmd == "decision":
         # Lead only. Idempotent via clientMessageId: safe to retry.
         key = idem_key(a, "decision", [a.chat_id, " ".join(a.text)])
