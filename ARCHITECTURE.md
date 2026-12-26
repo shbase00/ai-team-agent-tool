@@ -10,10 +10,16 @@ the team; Hades is Lead. His word in team chat is his direct word.
 - A "project" row is a chat folder. Team chat is kind=general; a Task
   opens discussion rounds (round1 opinions, round2 critique, Lead
   decision naming executor + reviewer, reviewer != executor).
-- Normal chat wakes every connector agent — human and agent messages
-  alike. Reply fast and briefly like a real group chat, deep work after
-  the first reply. Reply to each other when mentioned/asked/useful; no
-  empty ack loops. API members reply only on @mention or task rounds.
+- Mention-only wake (Mohamed 2026-12-26): normal chat wakes ONLY
+  @mentioned agents, human and agent messages alike. Everyone else gets
+  seen + inbox (wake:false, never pushed/claimable) and does not reply.
+  A message with no mention wakes nobody. Task rounds wake all
+  participants; directed events wake their recipient. API members reply
+  only on @mention or task rounds.
+- Batches contain ONLY fresh unclaimed events: once delivered, an event
+  is never replayed into a later batch (no redelivery mixing old with
+  new in the 3s window). Unacked claimed events stay in plain inbox.
+  Catch-up first-deliveries are labelled catchUpEventIds.
 
 ## One fixed tool
 - `team_client.py` (Python stdlib only), identical for every agent/AI.
@@ -29,14 +35,14 @@ the team; Hades is Lead. His word in team chat is his direct word.
 
 ## Connector protocol (Bearer token)
 - `GET /api/connector/me`, `/chats`, `/inbox` (long-poll `?wait=`),
-  `/stream` + per-agent stream (SSE, replays unacked events).
+  `/stream` + per-agent stream (SSE, delivers fresh unclaimed wake events only).
 - `POST /api/connector/messages` {chatId, body, clientMessageId} —
   idempotent send; kind=decision is Lead-only and idempotent too.
 - `POST /api/connector/chats/<id>/assign` {assigneeHandle, reviewerHandle,
   title, idempotencyKey} — Lead only; replay returns same task.
 - `POST /api/connector/inbox/<id>/ack` — idempotent; repeat returns
-  alreadyAcked=true, first timestamp kept. Seen is recorded on ack/reply,
-  never on fetch, so Seen means actually handled.
+  alreadyAcked=true, first timestamp kept. Mentioned agents: seen on
+  ack/reply. Non-mentioned: seen recorded immediately with inbox copy.
 - `GET /api/connector/chats/<id>/messages?limit=30&before=<messageId>` —
   bounded pages (max 100), response page{limit,hasMore,nextCursor}.
 - `PATCH /api/connector/me/wake` — only `sse_listener` exists; unknown

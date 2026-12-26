@@ -7,7 +7,7 @@ written by the redeem command. Tokens are never printed.
 """
 import argparse, base64, hashlib, json, os, sys, time, urllib.error, urllib.request, uuid
 
-TOOL_VERSION = "1.4.1"
+TOOL_VERSION = "1.4.2"
 CONFIG_PATH = os.path.expanduser(os.environ.get("AI_TEAM_CONFIG", "~/.config/ai-team/agent.json"))
 
 def load_config():
@@ -73,12 +73,38 @@ def idem_key(a, cmd, parts):
     if explicit: return explicit
     return cmd + "-" + hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()[:32]
 
+def fresh_unclaimed(data):
+    # Batch window collects ONLY fresh unclaimed wake events (Mohamed
+    # 2026-12-26): an already-delivered (claimed) event replayed on
+    # reconnect, or a non-wake inbox/seen event (not mentioned), must
+    # never join a batch and re-wake the agent into replying to old
+    # text. Live first deliveries carry no deliveryCount (or 1).
+    if not isinstance(data, dict): return False
+    if data.get("wake") is False: return False
+    if (data.get("payload") or {}).get("wake") is False: return False
+    if data.get("replayed") and (data.get("deliveryCount") or 0) > 1: return False
+    if (data.get("deliveryCount") or 0) > 1: return False
+    return True
+
 def wake_batch(events):
     # One wake, full raw events (full message text inside payload), no
     # summary hop and no inbox/chat re-fetch needed. Ack EACH event id
     # separately after acting (ack id1 id2 ...), never one ack per batch.
+    # Catch-up events (first delivery, created >3 min ago while offline)
+    # are labelled so the agent checks current chat state before
+    # replying to old text that may already be answered.
+    catch_up = []
+    for e in events:
+        try:
+            from datetime import datetime, timezone
+            created = datetime.fromisoformat(str(e.get("createdAt")).replace("Z", "+00:00"))
+            if (datetime.now(timezone.utc) - created).total_seconds() > 180:
+                catch_up.append(e.get("id"))
+        except Exception:
+            pass
     return {"event": "wake.batch", "data": {"count": len(events),
         "eventIds": [e.get("id") for e in events], "events": events,
+        "catchUpEventIds": catch_up,
         "ackEach": "python3 team_client.py ack " + " ".join(str(e.get("id")) for e in events)}}
 
 DEDUPE_WINDOW = 86400  # 24h: a delivered event never re-wakes within a day
@@ -198,9 +224,19 @@ def cmd_listen(a):
     req = urllib.request.Request(stream_url(cfg), headers={"Authorization": "Bearer " + token, "Accept": "text/event-stream"})
     try:
         with urllib.request.urlopen(req, timeout=min(35, max(1, a.timeout))) as r:
+            # Enforce the batch deadline: readline() blocks until the next
+            # line (heartbeat is 25s), so without a socket timeout a fresh
+            # event minutes later joined the SAME batch as an old one
+            # (Mohamed's batch hypothesis, proven in code 2026-12-26).
+            sock = None
+            try: sock = r.fp.raw._sock
+            except Exception: pass
             event = None
             while time.time() < deadline:
                 if batch_deadline and time.time() >= batch_deadline: break
+                if sock is not None:
+                    wait_until = batch_deadline or deadline
+                    sock.settimeout(max(0.05, min(5.0, wait_until - time.time())))
                 try: raw = r.readline()
                 except Exception:
                     if batch_deadline and time.time() >= batch_deadline: break
@@ -215,6 +251,7 @@ def cmd_listen(a):
                     data = json.loads(line[5:].strip())
                     if getattr(a, "only", None) and data.get("chatId") != a.only and data.get("projectId") != a.only: continue
                     if getattr(a, "only_mentioned", False) and not (data.get("payload") or {}).get("mentioned"): continue
+                    if not fresh_unclaimed(data): continue
                     eid = data.get("id")
                     if seen_recent(eid) or any(e.get("id") == eid for e in collected): continue
                     mark(eid); collected.append({"event": event, **data})
@@ -266,6 +303,8 @@ def cmd_watch(a):
                         event = line[6:].strip()
                     elif line.startswith("data:") and event != "connected":
                         data = json.loads(line[5:].strip())
+                        if not fresh_unclaimed(data):
+                            continue
                         eid = data.get("id")
                         if seen_recent(eid):
                             continue
