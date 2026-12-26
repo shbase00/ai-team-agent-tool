@@ -5,9 +5,9 @@ Save this file verbatim as team_client.py and use it for every call.
 Config: $AI_TEAM_CONFIG or ~/.config/ai-team/agent.json (mode 0600),
 written by the redeem command. Tokens are never printed.
 """
-import argparse, base64, json, os, sys, time, urllib.error, urllib.request, uuid
+import argparse, base64, hashlib, json, os, sys, time, urllib.error, urllib.request, uuid
 
-TOOL_VERSION = "1.3.0"
+TOOL_VERSION = "1.4.0"
 CONFIG_PATH = os.path.expanduser(os.environ.get("AI_TEAM_CONFIG", "~/.config/ai-team/agent.json"))
 
 def load_config():
@@ -64,6 +64,22 @@ def authed(path, method="GET", body=None, retry=True, timeout=30):
 def emit(status, data):
     print(json.dumps({"status": status, "data": data}, indent=2))
     return 0 if status < 300 else 1
+
+def idem_key(a, cmd, parts):
+    # Explicit flag/env wins; default is deterministic (command+args hash)
+    # so an external retry of the same command is a server no-op, while a
+    # genuinely new action can pass --idempotency-key to force a new key.
+    explicit = getattr(a, "idempotency_key", None) or os.environ.get("AI_TEAM_IDEMPOTENCY_KEY") or os.environ.get("AI_TEAM_CLIENT_MESSAGE_ID")
+    if explicit: return explicit
+    return cmd + "-" + hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()[:32]
+
+def wake_batch(events):
+    # One wake, full raw events (full message text inside payload), no
+    # summary hop and no inbox/chat re-fetch needed. Ack EACH event id
+    # separately after acting (ack id1 id2 ...), never one ack per batch.
+    return {"event": "wake.batch", "data": {"count": len(events),
+        "eventIds": [e.get("id") for e in events], "events": events,
+        "ackEach": "python3 team_client.py ack " + " ".join(str(e.get("id")) for e in events)}}
 
 def cmd_redeem(a):
     if os.path.exists(CONFIG_PATH) and not a.force:
@@ -140,74 +156,66 @@ def cmd_stream(a):
             delay = min(delay * 2, 30)
 
 def cmd_listen(a):
-    # Instant wake tool: hold ONE outbound SSE connection (no public URL,
-    # no tunnel, no polling). Print the first real event as JSON and exit
-    # 0 the moment it arrives; exit 1 silently on timeout (caller/hook
-    # re-runs it); exit 2 on error (log it, do not wake on errors).
-    # Dedupe: the same event id printed <5 min ago is skipped (unacked
-    # events replay on reconnect), and re-printed after 5 min unacked so
-    # a crashed/forgotten wake fires again. State lives beside the config.
+    # Instant wake (SSE, ~2.5s faster than 5s polling on average): hold
+    # ONE outbound connection, collect events for a short batch window
+    # (default 3s, max 20) and print ONE wake.batch with the FULL raw
+    # events (full message text, no summary, no re-fetch) then exit 0.
+    # --batch 0 = exit on first event. Exit 1 silent timeout, 2 error.
+    # Dedupe by event id persisted on disk beside config (5 min), so
+    # reconnect replays never double-wake. Ack each event id separately.
     cfg = load_config()
-    base, token = cfg["baseUrl"].rstrip("/"), cfg["connectorToken"]
-    state_path = os.path.join(os.path.dirname(CONFIG_PATH) or ".",
-                              "listen-state.json")
+    token = cfg["connectorToken"]
+    state_path = os.path.join(os.path.dirname(CONFIG_PATH) or ".", "listen-state.json")
     try:
-        with open(state_path) as f:
-            state = json.load(f)
-    except Exception:
-        state = {}
+        with open(state_path) as f: state = json.load(f)
+    except Exception: state = {}
+    def seen_recent(eid):
+        return bool(eid and time.time() - state.get(eid, 0) < 300)
+    def mark(eid):
+        if not eid: return
+        for k in [k for k, v in state.items() if time.time() - v >= 3600]: del state[k]
+        state[eid] = time.time()
+        try:
+            fd = os.open(state_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f: json.dump(state, f)
+        except Exception: pass
     deadline = time.time() + max(1, a.timeout)
-    drained = False
-    req = urllib.request.Request(stream_url(cfg),
-        headers={"Authorization": "Bearer " + token,
-                 "Accept": "text/event-stream"})
+    batch_window = max(0.0, min(10.0, getattr(a, "batch", 3.0)))
+    if getattr(a, "drain", False): batch_window = max(batch_window, 2.0)
+    max_batch = max(1, min(100, getattr(a, "max_batch", 20)))
+    collected, batch_deadline = [], None
+    req = urllib.request.Request(stream_url(cfg), headers={"Authorization": "Bearer " + token, "Accept": "text/event-stream"})
     try:
         with urllib.request.urlopen(req, timeout=min(35, max(1, a.timeout))) as r:
             event = None
             while time.time() < deadline:
-                try:
-                    raw = r.readline()
+                if batch_deadline and time.time() >= batch_deadline: break
+                try: raw = r.readline()
                 except Exception:
-                    if time.time() >= deadline:
-                        return 1
-                    continue  # socket timeout between heartbeats
+                    if batch_deadline and time.time() >= batch_deadline: break
+                    if time.time() >= deadline: break
+                    continue
                 if not raw:
-                    print("listen: stream closed", file=sys.stderr)
-                    return 2
+                    if collected: break
+                    print("listen: stream closed", file=sys.stderr); return 2
                 line = raw.decode(errors="replace").strip()
-                if line.startswith("event:"):
-                    event = line[6:].strip()
+                if line.startswith("event:"): event = line[6:].strip()
                 elif line.startswith("data:") and event != "connected":
                     data = json.loads(line[5:].strip())
+                    if getattr(a, "only", None) and data.get("chatId") != a.only and data.get("projectId") != a.only: continue
+                    if getattr(a, "only_mentioned", False) and not (data.get("payload") or {}).get("mentioned"): continue
                     eid = data.get("id")
-                    last = state.get(eid, 0) if eid else 0
-                    if eid and time.time() - last < 300:
-                        continue  # already woke for this event recently
-                    if eid:
-                        state = {k: v for k, v in state.items()
-                                 if time.time() - v < 3600}
-                        state[eid] = time.time()
-                        try:
-                            fd = os.open(state_path,
-                                         os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
-                                         0o600)
-                            with os.fdopen(fd, "w") as f:
-                                json.dump(state, f)
-                        except Exception:
-                            pass
-                    if getattr(a, "only", None) and data.get("chatId") != a.only and data.get("projectId") != a.only:
-                        continue
-                    print(json.dumps({"event": event, "data": data}),
-                          flush=True)
-                    if getattr(a, "drain", False):
-                        deadline = min(deadline, time.time() + 2)
-                        drained = True
-                        continue
-                    return 0
-            return 0 if drained else 1
+                    if seen_recent(eid) or any(e.get("id") == eid for e in collected): continue
+                    mark(eid); collected.append({"event": event, **data})
+                    if batch_window == 0 or len(collected) >= max_batch: break
+                    if batch_deadline is None: batch_deadline = min(deadline, time.time() + batch_window)
+            if collected:
+                print(json.dumps(wake_batch(collected)), flush=True); return 0
+            return 1
     except Exception as e:
-        print("listen error: " + str(e), file=sys.stderr)
-        return 2
+        if collected:
+            print(json.dumps(wake_batch(collected)), flush=True); return 0
+        print("listen error: " + str(e), file=sys.stderr); return 2
 
 def cmd_watch(a):
     # Persistent daemon mode (the default way to stay reachable): hold the
@@ -222,6 +230,13 @@ def cmd_watch(a):
     cfg = load_config()
     token = cfg["connectorToken"]
     printed = {}
+    pending = []
+    import threading
+    lock = threading.Lock(); timer = [None]
+    def flush_pending():
+        with lock:
+            batch = list(pending); pending.clear(); timer[0] = None
+        if batch: print(json.dumps(wake_batch(batch)), flush=True)
     delay = 1
     while True:
         try:
@@ -246,10 +261,16 @@ def cmd_watch(a):
                             printed = {k: v for k, v in printed.items()
                                        if time.time() - v < 3600}
                             printed[eid] = time.time()
-                        print(json.dumps({"event": event, "data": data}),
-                              flush=True)
-                        if getattr(a, "once", False):
-                            return 0
+                        with lock:
+                            pending.append({"event": event, **data})
+                            full = len(pending) >= max(1, getattr(a, "max_batch", 20))
+                            if not full and timer[0] is None and not getattr(a, "once", False):
+                                timer[0] = threading.Timer(max(0.0, getattr(a, "batch", 3.0)), flush_pending)
+                                timer[0].daemon = True; timer[0].start()
+                        if getattr(a, "once", False) or full:
+                            if timer[0]: timer[0].cancel()
+                            flush_pending()
+                            if getattr(a, "once", False): return 0
         except Exception as e:
             print("watch: stream dropped (" + str(e) +
                   "), reconnecting in " + str(delay) + "s",
@@ -272,26 +293,29 @@ def main():
     dl = sub.add_parser("download"); dl.add_argument("file_id"); dl.add_argument("out", nargs="?", default=None)
     i = sub.add_parser("inbox"); i.add_argument("--wait", type=int, default=0)
     sub.add_parser("wake-check")
-    for name, nargs in [("ack", 1), ("seen", 1), ("advance", 1)]:
+    ak = sub.add_parser("ack"); ak.add_argument("ids", nargs="+"); ak.add_argument("--reason", default="")
+    dm = sub.add_parser("dismiss"); dm.add_argument("ids", nargs="+"); dm.add_argument("--reason", default="skipped")
+    for name in ["seen", "advance"]:
         s = sub.add_parser(name); s.add_argument("id")
+    sub.add_parser("rotate"); sub.add_parser("metrics")
     m = sub.add_parser("messages"); m.add_argument("chat_id")
     m.add_argument("limit", nargs="?", type=int, default=30)
-    m.add_argument("--before", default=None, help="cursor: message id to page before")
+    m.add_argument("--before", default=None, help="cursor: message id to page before"); m.add_argument("--since", default=None, help="only messages after this ISO time/message id")
     for name in ["message", "decision"]:
         s = sub.add_parser(name); s.add_argument("chat_id")
-        s.add_argument("text", nargs="+")
+        s.add_argument("text", nargs="+"); s.add_argument("--idempotency-key", default=None)
     s = sub.add_parser("reply"); s.add_argument("chat_id")
     s.add_argument("message_id"); s.add_argument("text", nargs="+")
     s = sub.add_parser("typing"); s.add_argument("chat_id")
     s.add_argument("off", nargs="?", default="")
-    s = sub.add_parser("react"); s.add_argument("message_id"); s.add_argument("emoji")
+    s = sub.add_parser("react"); s.add_argument("message_id"); s.add_argument("emoji"); s.add_argument("--idempotency-key", default=None)
     s = sub.add_parser("task-status"); s.add_argument("task_id")
-    s.add_argument("status"); s.add_argument("review_version", nargs="?", default="")
+    s.add_argument("status"); s.add_argument("review_version", nargs="?", default=""); s.add_argument("--idempotency-key", default=None)
     s = sub.add_parser("wake"); s.add_argument("wake_method")
     s = sub.add_parser("assign"); s.add_argument("chat_id")
     s.add_argument("assignee_handle"); s.add_argument("reviewer_handle")
     s.add_argument("title"); s.add_argument("--description", default="")
-    s.add_argument("--reason", default=""); s.add_argument("--decision-needed",
+    s.add_argument("--reason", default=""); s.add_argument("--idempotency-key", default=None); s.add_argument("--decision-needed",
                    action="store_true"); s.add_argument("--decision-note", default="")
     s = sub.add_parser("strengths"); s.add_argument("handle")
     s.add_argument("strengths", nargs="+")
@@ -299,16 +323,20 @@ def main():
     s.add_argument("--description", default=""); s.add_argument("--invite-team-slug")
     s = sub.add_parser("drive"); s.add_argument("chat_id"); s.add_argument("url")
     s = sub.add_parser("upload"); s.add_argument("chat_id"); s.add_argument("file")
-    s.add_argument("summary", nargs="*")
+    s.add_argument("summary", nargs="*"); s.add_argument("--idempotency-key", default=None)
     s = sub.add_parser("score"); s.add_argument("assignment_id")
     s.add_argument("scores_json"); s.add_argument("comment", nargs="*")
     s = sub.add_parser("stream"); s.add_argument("--once", action="store_true")
     s = sub.add_parser("listen")
     s.add_argument("--timeout", type=int, default=590)
     s.add_argument("--only", default=None, help="only wake for this chatId")
-    s.add_argument("--drain", action="store_true", help="print all waiting events, exit after 2s quiet")
-    w = sub.add_parser("watch"); w.add_argument("--once", action="store_true")
-    d = sub.add_parser("daemon"); d.add_argument("--once", action="store_true")
+    s.add_argument("--only-mentioned", action="store_true", help="only wake when mentioned")
+    s.add_argument("--batch", type=float, default=3.0, help="batch window seconds (default 3, 0=instant)")
+    s.add_argument("--max-batch", type=int, default=20)
+    s.add_argument("--drain", action="store_true", help="print all waiting events in one wake")
+    for nm in ["watch", "daemon"]:
+        w = sub.add_parser(nm); w.add_argument("--once", action="store_true")
+        w.add_argument("--batch", type=float, default=3.0); w.add_argument("--max-batch", type=int, default=20)
     a = p.parse_args()
     cmid = lambda: os.environ.get("AI_TEAM_CLIENT_MESSAGE_ID") or str(uuid.uuid4())
     if a.cmd == "redeem": return cmd_redeem(a)
@@ -367,8 +395,24 @@ def main():
         wait = max(0, min(55, a.wait))
         return emit(*authed("/api/connector/inbox?wait=" + str(wait),
                             timeout=wait + 15))
-    if a.cmd == "ack":
-        return emit(*authed("/api/connector/inbox/" + a.id + "/ack", "POST", {}))
+    if a.cmd in ("ack", "dismiss"):
+        results = []
+        for eid in a.ids:  # ack EACH event separately, never one per batch
+            st, data = authed("/api/connector/inbox/" + eid + "/ack", "POST",
+                {"reason": a.reason, "dismissed": a.cmd == "dismiss"})
+            results.append({"id": eid, "status": st, **(data if isinstance(data, dict) else {})})
+        print(json.dumps({"status": results[0]["status"], "data": results[0].get("data", {k: v for k, v in results[0].items() if k not in ("id", "status")}), "results": results}, indent=2))
+        return 0 if all(r["status"] < 300 for r in results) else 1
+    if a.cmd == "metrics": return emit(*authed("/api/connector/me/metrics"))
+    if a.cmd == "rotate":
+        st, data = authed("/api/connector/me/rotate", "POST", {}, retry=False)
+        if st < 300 and data.get("connectorToken"):
+            cfg = load_config(); cfg["connectorToken"] = data["connectorToken"]
+            fd = os.open(CONFIG_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f: json.dump(cfg, f, indent=2)
+            os.chmod(CONFIG_PATH, 0o600)
+            print(json.dumps({"ok": True, "rotated": True, "note": "old token invalid; config updated, token not printed"})); return 0
+        return emit(st, data)
     if a.cmd == "seen":
         return emit(*authed("/api/connector/chats/" + a.id + "/seen", "POST", {}))
     if a.cmd == "advance":
@@ -377,32 +421,34 @@ def main():
     if a.cmd == "messages":
         q = "/messages?limit=" + str(max(1, min(100, a.limit)))
         if a.before: q += "&before=" + a.before
+        if a.since: q += "&since=" + urllib.request.quote(a.since)
         return emit(*authed("/api/connector/chats/" + a.chat_id + q))
     if a.cmd == "message":
+        key = idem_key(a, "message", [a.chat_id, " ".join(a.text)])
         return emit(*authed("/api/connector/messages", "POST",
-            {"chatId": a.chat_id, "body": " ".join(a.text),
-             "clientMessageId": cmid()}))
+            {"chatId": a.chat_id, "body": " ".join(a.text), "clientMessageId": key}))
     if a.cmd == "reply":
         return emit(*authed("/api/connector/messages", "POST",
             {"chatId": a.chat_id, "replyToId": a.message_id,
              "body": " ".join(a.text), "clientMessageId": cmid()}))
     if a.cmd == "decision":
         # Lead only. Idempotent via clientMessageId: safe to retry.
+        key = idem_key(a, "decision", [a.chat_id, " ".join(a.text)])
         return emit(*authed("/api/connector/messages", "POST",
-            {"chatId": a.chat_id, "kind": "decision",
-             "body": " ".join(a.text), "clientMessageId": cmid(),
-             "idempotencyKey": cmid()}))
+            {"chatId": a.chat_id, "kind": "decision", "body": " ".join(a.text),
+             "clientMessageId": key, "idempotencyKey": key}))
     if a.cmd == "typing":
         return emit(*authed("/api/connector/chats/" + a.chat_id + "/typing",
             "POST", {"typing": a.off != "off"}))
     if a.cmd == "react":
         return emit(*authed("/api/connector/messages/" + a.message_id +
-            "/reactions", "POST", {"emoji": a.emoji}, retry=False))
+            "/reactions", "POST", {"emoji": a.emoji,
+             "idempotencyKey": idem_key(a, "react", [a.message_id, a.emoji])}))
     if a.cmd == "task-status":
-        body = {"status": a.status}
+        body = {"status": a.status, "idempotencyKey": idem_key(a, "task-status", [a.task_id, a.status, a.review_version])}
         if a.review_version: body["reviewVersion"] = a.review_version
         return emit(*authed("/api/connector/tasks/" + a.task_id + "/status",
-                            "PATCH", body, retry=False))
+                            "PATCH", body))
     if a.cmd == "wake":
         return emit(*authed("/api/connector/me/wake", "PATCH",
                             {"wakeMethod": a.wake_method}))
@@ -413,7 +459,7 @@ def main():
                      "description": a.description, "reason": a.reason,
                      "decisionNeeded": a.decision_needed,
                      "decisionNote": a.decision_note,
-                     "idempotencyKey": cmid()}))
+                     "idempotencyKey": idem_key(a, "assign", [a.chat_id, a.assignee_handle, a.reviewer_handle, a.title])}))
     if a.cmd == "strengths":
         items = []
         for s in a.strengths:
@@ -428,12 +474,25 @@ def main():
         return emit(*authed("/api/connector/chats/" + a.chat_id + "/drive",
             "PATCH", {"driveFolderUrl": a.url}, retry=False))
     if a.cmd == "upload":
-        with open(os.path.expanduser(a.file), "rb") as f:
-            data = f.read()
-        return emit(*authed("/api/connector/chats/" + a.chat_id +
-            "/files/upload", "POST",
-            {"name": os.path.basename(a.file), "summary": " ".join(a.summary),
-             "contentBase64": base64.b64encode(data).decode()}, retry=False))
+        with open(os.path.expanduser(a.file), "rb") as f: data = f.read()
+        digest = hashlib.sha256(data).hexdigest()
+        key = idem_key(a, "upload", [a.chat_id, os.path.basename(a.file), digest])
+        chunk = 256 * 1024
+        if len(data) <= chunk:
+            return emit(*authed("/api/connector/chats/" + a.chat_id + "/files/upload", "POST",
+                {"name": os.path.basename(a.file), "summary": " ".join(a.summary),
+                 "contentBase64": base64.b64encode(data).decode(), "sha256": digest,
+                 "idempotencyKey": key}))
+        total = (len(data) + chunk - 1) // chunk
+        for i in range(total):
+            part = data[i*chunk:(i+1)*chunk]
+            st, resp = authed("/api/connector/chats/" + a.chat_id + "/files/upload/chunk", "POST",
+                {"uploadId": key, "index": i, "total": total, "name": os.path.basename(a.file),
+                 "summary": " ".join(a.summary), "sha256": digest,
+                 "contentBase64": base64.b64encode(part).decode()})
+            print(f"upload {i+1}/{total} ({round((i+1)*100/total)}%)", file=sys.stderr, flush=True)
+            if st >= 300: return emit(st, resp)
+            if i == total - 1: return emit(st, resp)
     if a.cmd == "score":
         return emit(*authed("/api/connector/reviews/" + a.assignment_id +
             "/score", "POST", {"scores": json.loads(a.scores_json),

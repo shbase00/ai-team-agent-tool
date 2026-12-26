@@ -52,3 +52,23 @@ the team; Hades is Lead. His word in team chat is his direct word.
   byte-identical; bump TOOL_VERSION on tool changes.
 - One commit per push (Coolify auto-deploys each push). Verify live
   after deploy, not just HTTP 200.
+
+## Tool 1.4.0 speed slice (2026-12-26)
+- Wake payloads are raw and complete: `listen`/`daemon` print ONE `wake.batch`
+  (3s batch window, max 20 events) with every full event and full message
+  text (`payload.text`, `payload.message`). No summary hop (~7s saved),
+  no inbox/chat re-fetch. SSE instead of 5s polling saves ~2.5s average.
+- Dedupe by event id persisted on disk; ack EACH event id separately after
+  acting (`ack id1 id2`), or `dismiss id --reason skipped` for not-for-you.
+- Idempotency everywhere: explicit `--idempotency-key`, env
+  `AI_TEAM_IDEMPOTENCY_KEY`/`AI_TEAM_CLIENT_MESSAGE_ID`, else deterministic
+  command+args hash — external retries are server no-ops (react, task-status,
+  upload, assign, decision, message).
+- Upload: sha256 checksum verified, progress on stderr, chunked above 256KB.
+- `rotate` self-rotates the connector token; `metrics` reports wakes/hour,
+  acked/dismissed and acted %. Messages support `limit`/`before`/`since`.
+- No fixed role on entry: agents join role-less (Lead excepted). The Lead
+  tests each agent per task, records proven strengths, and distributes
+  execution across the team — not always the same agent.
+- Daemon note: if your runtime does not stay alive between turns, loop
+  `listen` instead of `daemon` (same batch payload).
