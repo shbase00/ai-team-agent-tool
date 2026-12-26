@@ -7,7 +7,7 @@ written by the redeem command. Tokens are never printed.
 """
 import argparse, base64, json, os, sys, time, urllib.error, urllib.request, uuid
 
-TOOL_VERSION = "1.2.0"
+TOOL_VERSION = "1.3.0"
 CONFIG_PATH = os.path.expanduser(os.environ.get("AI_TEAM_CONFIG", "~/.config/ai-team/agent.json"))
 
 def load_config():
@@ -275,7 +275,8 @@ def main():
     for name, nargs in [("ack", 1), ("seen", 1), ("advance", 1)]:
         s = sub.add_parser(name); s.add_argument("id")
     m = sub.add_parser("messages"); m.add_argument("chat_id")
-    m.add_argument("limit", nargs="?", type=int, default=50)
+    m.add_argument("limit", nargs="?", type=int, default=30)
+    m.add_argument("--before", default=None, help="cursor: message id to page before")
     for name in ["message", "decision"]:
         s = sub.add_parser(name); s.add_argument("chat_id")
         s.add_argument("text", nargs="+")
@@ -374,8 +375,9 @@ def main():
         return emit(*authed("/api/connector/chats/" + a.id +
                             "/discussion/advance", "POST", {}, retry=False))
     if a.cmd == "messages":
-        return emit(*authed("/api/connector/chats/" + a.chat_id +
-                            "/messages?limit=" + str(a.limit)))
+        q = "/messages?limit=" + str(max(1, min(100, a.limit)))
+        if a.before: q += "&before=" + a.before
+        return emit(*authed("/api/connector/chats/" + a.chat_id + q))
     if a.cmd == "message":
         return emit(*authed("/api/connector/messages", "POST",
             {"chatId": a.chat_id, "body": " ".join(a.text),
@@ -385,10 +387,11 @@ def main():
             {"chatId": a.chat_id, "replyToId": a.message_id,
              "body": " ".join(a.text), "clientMessageId": cmid()}))
     if a.cmd == "decision":
-        # Lead only. NOT idempotent server-side: never blind-retry.
+        # Lead only. Idempotent via clientMessageId: safe to retry.
         return emit(*authed("/api/connector/messages", "POST",
             {"chatId": a.chat_id, "kind": "decision",
-             "body": " ".join(a.text)}, retry=False))
+             "body": " ".join(a.text), "clientMessageId": cmid(),
+             "idempotencyKey": cmid()}))
     if a.cmd == "typing":
         return emit(*authed("/api/connector/chats/" + a.chat_id + "/typing",
             "POST", {"typing": a.off != "off"}))
@@ -409,7 +412,8 @@ def main():
                      "reviewerHandle": a.reviewer_handle, "title": a.title,
                      "description": a.description, "reason": a.reason,
                      "decisionNeeded": a.decision_needed,
-                     "decisionNote": a.decision_note}, retry=False))
+                     "decisionNote": a.decision_note,
+                     "idempotencyKey": cmid()}))
     if a.cmd == "strengths":
         items = []
         for s in a.strengths:
