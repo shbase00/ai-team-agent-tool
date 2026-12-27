@@ -241,7 +241,7 @@ def cmd_listen(a):
                 except Exception:
                     if batch_deadline and time.time() >= batch_deadline: break
                     if time.time() >= deadline: break
-                    continue
+                    time.sleep(0.2); continue
                 if not raw:
                     if collected: break
                     print("listen: stream closed", file=sys.stderr); return 2
