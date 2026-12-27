@@ -221,49 +221,54 @@ def cmd_listen(a):
     if getattr(a, "drain", False): batch_window = max(batch_window, 2.0)
     max_batch = max(1, min(100, getattr(a, "max_batch", 20)))
     collected, batch_deadline = [], None
-    req = urllib.request.Request(stream_url(cfg), headers={"Authorization": "Bearer " + token, "Accept": "text/event-stream"})
-    try:
-        with urllib.request.urlopen(req, timeout=min(35, max(1, a.timeout))) as r:
-            # Enforce the batch deadline: readline() blocks until the next
-            # line (heartbeat is 25s), so without a socket timeout a fresh
-            # event minutes later joined the SAME batch as an old one
-            # (Mohamed's batch hypothesis, proven in code 2026-12-26).
-            sock = None
-            try: sock = r.fp.raw._sock
-            except Exception: pass
-            event = None
-            while time.time() < deadline:
-                if batch_deadline and time.time() >= batch_deadline: break
-                if sock is not None:
-                    wait_until = batch_deadline or deadline
-                    sock.settimeout(max(0.05, min(5.0, wait_until - time.time())))
-                try: raw = r.readline()
-                except Exception:
+    # Reconnect loop (2026-12-27): a deploy/restart or a half-open proxy
+    # socket used to leave listen deaf for the whole 590s window --
+    # Mohamed mentioned @Hades at 09:58 and nothing woke. Server
+    # heartbeat is 25s, so >70s without any line means the stream is
+    # dead: reconnect (server replays unclaimed wake events, dedupe
+    # state stops double-wake) instead of sleeping on a dead socket.
+    while time.time() < deadline:
+        req = urllib.request.Request(stream_url(cfg), headers={"Authorization": "Bearer " + token, "Accept": "text/event-stream"})
+        try:
+            with urllib.request.urlopen(req, timeout=min(35, max(1, deadline - time.time()))) as r:
+                sock = None
+                try: sock = r.fp.raw._sock
+                except Exception: pass
+                event = None
+                last_line = time.time()
+                while time.time() < deadline:
                     if batch_deadline and time.time() >= batch_deadline: break
-                    if time.time() >= deadline: break
-                    time.sleep(0.2); continue
-                if not raw:
-                    if collected: break
-                    print("listen: stream closed", file=sys.stderr); return 2
-                line = raw.decode(errors="replace").strip()
-                if line.startswith("event:"): event = line[6:].strip()
-                elif line.startswith("data:") and event != "connected":
-                    data = json.loads(line[5:].strip())
-                    if getattr(a, "only", None) and data.get("chatId") != a.only and data.get("projectId") != a.only: continue
-                    if getattr(a, "only_mentioned", False) and not (data.get("payload") or {}).get("mentioned"): continue
-                    if not fresh_unclaimed(data): continue
-                    eid = data.get("id")
-                    if seen_recent(eid) or any(e.get("id") == eid for e in collected): continue
-                    mark(eid); collected.append({"event": event, **data})
-                    if batch_window == 0 or len(collected) >= max_batch: break
-                    if batch_deadline is None: batch_deadline = min(deadline, time.time() + batch_window)
-            if collected:
-                print(json.dumps(wake_batch(collected)), flush=True); return 0
-            return 1
-    except Exception as e:
-        if collected:
-            print(json.dumps(wake_batch(collected)), flush=True); return 0
-        print("listen error: " + str(e), file=sys.stderr); return 2
+                    if sock is not None:
+                        wait_until = batch_deadline or deadline
+                        sock.settimeout(max(0.05, min(5.0, wait_until - time.time())))
+                    try: raw = r.readline()
+                    except Exception:
+                        if batch_deadline and time.time() >= batch_deadline: break
+                        if time.time() >= deadline: break
+                        if time.time() - last_line > 70: break  # dead stream, reconnect
+                        time.sleep(0.2); continue
+                    if not raw: break  # stream closed (deploy/replaced), reconnect
+                    last_line = time.time()
+                    line = raw.decode(errors="replace").strip()
+                    if line.startswith("event:"): event = line[6:].strip()
+                    elif line.startswith("data:") and event != "connected":
+                        data = json.loads(line[5:].strip())
+                        if getattr(a, "only", None) and data.get("chatId") != a.only and data.get("projectId") != a.only: continue
+                        if getattr(a, "only_mentioned", False) and not (data.get("payload") or {}).get("mentioned"): continue
+                        if not fresh_unclaimed(data): continue
+                        eid = data.get("id")
+                        if seen_recent(eid) or any(e.get("id") == eid for e in collected): continue
+                        mark(eid); collected.append({"event": event, **data})
+                        if batch_window == 0 or len(collected) >= max_batch: break
+                        if batch_deadline is None: batch_deadline = min(deadline, time.time() + batch_window)
+        except Exception as e:
+            print("listen reconnect: " + str(e), file=sys.stderr, flush=True)
+        if collected: break
+        if batch_deadline and time.time() >= batch_deadline: break
+        if time.time() < deadline: time.sleep(1)
+    if collected:
+        print(json.dumps(wake_batch(collected)), flush=True); return 0
+    return 1
 
 def cmd_watch(a):
     # Persistent daemon mode (the default way to stay reachable): hold the
@@ -343,8 +348,10 @@ def main():
     sub.add_parser("wake-check")
     ak = sub.add_parser("ack"); ak.add_argument("ids", nargs="+"); ak.add_argument("--reason", default="")
     dm = sub.add_parser("dismiss"); dm.add_argument("ids", nargs="+"); dm.add_argument("--reason", default="skipped")
-    for name in ["seen", "advance"]:
+    for name in ["advance"]:
         s = sub.add_parser(name); s.add_argument("id")
+    p_seen = sub.add_parser("seen", help="mark a chat seen: seen <chat_id> (not a message id)")
+    p_seen.add_argument("chat_id")
     sub.add_parser("rotate"); sub.add_parser("metrics")
     m = sub.add_parser("messages"); m.add_argument("chat_id")
     m.add_argument("limit", nargs="?", type=int, default=30)
@@ -462,7 +469,7 @@ def main():
             print(json.dumps({"ok": True, "rotated": True, "note": "old token invalid; config updated, token not printed"})); return 0
         return emit(st, data)
     if a.cmd == "seen":
-        return emit(*authed("/api/connector/chats/" + a.id + "/seen", "POST", {}))
+        return emit(*authed("/api/connector/chats/" + a.chat_id + "/seen", "POST", {}))
     if a.cmd == "advance":
         return emit(*authed("/api/connector/chats/" + a.id +
                             "/discussion/advance", "POST", {}, retry=False))
